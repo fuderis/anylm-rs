@@ -1,32 +1,68 @@
 pub mod search;
 pub use search::Search;
 
-use crate::{api::*, chunk::ResponseError, options::Options, prelude::*};
+use crate::{api::*, error::ResponseError, http, options::Options, prelude::*, utils};
 
-use pearce::{Client, Header, Proxy};
 use std::time::Duration;
 
 /// Embeddings usage info.
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct Usage {
+    #[serde(default)]
     pub total_tokens: usize,
+    #[serde(default)]
+    pub prompt_tokens: usize,
 }
 
 /// Embeddings response.
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct EmbeddingsData {
+    #[serde(default)]
     pub object: String,
     pub data: Vec<Embedding>,
+    #[serde(default)]
     pub model: String,
+    #[serde(default)]
     pub usage: Usage,
 }
 
+impl EmbeddingsData {
+    /// Returns the vectors in the input order.
+    pub fn vectors(&self) -> Vec<&[f32]> {
+        let mut items: Vec<&Embedding> = self.data.iter().collect();
+        items.sort_by_key(|e| e.index);
+        items.into_iter().map(|e| e.embedding.as_slice()).collect()
+    }
+}
+
 /// Embedding chunk.
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct Embedding {
+    #[serde(default)]
     pub object: String,
+    #[serde(default)]
     pub index: usize,
     pub embedding: Vec<f32>,
+}
+
+impl Embedding {
+    /// Cosine similarity with another embedding (`-1.0..=1.0`, `0.0` for mismatched / zero vectors).
+    pub fn cosine_similarity(&self, other: &Embedding) -> f32 {
+        let (a, b) = (&self.embedding, &other.embedding);
+        if a.len() != b.len() || a.is_empty() {
+            return 0.0;
+        }
+
+        let dot: f32 = a.iter().zip(b).map(|(x, y)| x * y).sum();
+        let na: f32 = a.iter().map(|x| x * x).sum::<f32>().sqrt();
+        let nb: f32 = b.iter().map(|x| x * x).sum::<f32>().sqrt();
+
+        if na == 0.0 || nb == 0.0 {
+            0.0
+        } else {
+            dot / (na * nb)
+        }
+    }
 }
 
 /// Embeddings request.
@@ -54,6 +90,9 @@ pub struct Embeddings {
     pub model: String,
     /// Input texts.
     pub input: Vec<String>,
+    /// Accept invalid TLS certificates (dangerous! for debugging proxies only).
+    #[serde(skip)]
+    pub accept_invalid_certs: bool,
     /// Embedding search type optimization.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub search: Option<Search>,
@@ -85,6 +124,7 @@ impl Embeddings {
             timeout: Duration::from_secs(30),
             model: String::new(),
             input: Vec::new(),
+            accept_invalid_certs: false,
             search: None,
         }
     }
@@ -172,6 +212,12 @@ impl Embeddings {
         self
     }
 
+    /// Accepts invalid TLS certificates. **Dangerous**: disables the protection from MITM attacks.
+    pub fn danger_accept_invalid_certs(mut self, accept: bool) -> Self {
+        self.accept_invalid_certs = accept;
+        self
+    }
+
     pub fn search(mut self, search: Search) -> Self {
         self.search = Some(search);
         self
@@ -222,78 +268,146 @@ impl Embeddings {
     }
 
     pub(crate) fn build_url(&self) -> String {
-        let host = self.resolve_base_url();
-
-        format!(
-            "{}{}{}",
-            host,
-            if host.ends_with('/') { "" } else { "/" },
-            self.api_kind.embeddings_path(&self.model)
+        utils::join_url(
+            self.resolve_base_url(),
+            &self.api_kind.embeddings_path(&self.model),
         )
     }
 
-    /// Sends request to LLM server.
-    pub async fn send(mut self) -> Result<EmbeddingsData, Error> {
-        let url = self.build_url();
-        let api_key = self.resolve_api_key();
-
-        // serialize request data
-        let mut data = json::to_value(&self)?;
-        let obj = data.as_object_mut().unwrap();
-
+    /// Builds the request body for the selected API standard.
+    pub(crate) fn build_body(&self) -> JsonValue {
         #[cfg(feature = "google")]
         if self.api_kind.is_google() {
-            let parts: Vec<JsonValue> = self
+            let model = format!("models/{}", self.model.trim_start_matches("models/"));
+
+            let requests: Vec<JsonValue> = self
                 .input
                 .iter()
-                .map(|text| json!({ "text": text }))
+                .map(|text| {
+                    let mut req = json!({
+                        "model": model,
+                        "content": { "parts": [{ "text": text }] },
+                    });
+                    if let Some(search) = self.search {
+                        req["taskType"] = json!(search.task_type());
+                    }
+                    req
+                })
                 .collect();
 
-            *obj = json!({
-                "content": { "parts": parts }
-            })
-            .as_object()
-            .unwrap()
-            .clone();
+            return json!({ "requests": requests });
         }
 
-        // create client & configure proxy
-        let mut client = Client::tcp()
-            .post(&url)
-            .header(Header::ContentType, "application/json")
-            .json(&obj)
-            .timeout(self.timeout);
-
-        if let Some(proxy) = self.proxy.take() {
-            client = client.proxy(proxy).danger_accept_invalid_certs(true);
+        #[cfg(feature = "anthropic")]
+        if self.api_kind.is_anthropic() {
+            // Voyage-like API
+            let mut body = json!({ "model": self.model, "input": self.input });
+            if let Some(search) = self.search {
+                body["input_type"] = json!(search.input_type());
+            }
+            return body;
         }
 
-        let mut request = client;
+        // OpenAI-compatible: the official models know nothing about search types,
+        // while `nomic`-like local models expect a text prefix
+        let input: Vec<String> = match self.search {
+            Some(search) if !self.is_default_base_url() => self
+                .input
+                .iter()
+                .map(|t| format!("{}{}", search.prefix(), t))
+                .collect(),
+            _ => self.input.clone(),
+        };
 
-        // set api key
+        json!({ "model": self.model, "input": input })
+    }
+
+    /// Parses the server response.
+    fn parse_response(&self, value: JsonValue) -> Result<EmbeddingsData, Error> {
         #[cfg(feature = "google")]
         if self.api_kind.is_google() {
-            request = request.header("x-goog-api-key", &api_key);
-        } else {
-            request = request.header(Header::Authorization, format!("Bearer {api_key}"));
+            let items = value
+                .get("embeddings")
+                .and_then(|e| e.as_array())
+                .ok_or_else(|| {
+                    Error::InvalidResponse("no `embeddings` field in the response".to_string())
+                })?;
+
+            let mut data = Vec::with_capacity(items.len());
+            for (index, item) in items.iter().enumerate() {
+                let values = item
+                    .get("values")
+                    .cloned()
+                    .ok_or_else(|| Error::InvalidResponse("embedding has no `values`".to_string()))?;
+
+                data.push(Embedding {
+                    object: "embedding".to_string(),
+                    index,
+                    embedding: json::from_value(values)?,
+                });
+            }
+
+            return Ok(EmbeddingsData {
+                object: "list".to_string(),
+                data,
+                model: self.model.clone(),
+                usage: Usage::default(),
+            });
         }
-        #[cfg(not(feature = "google"))]
-        {
-            request = request.header(Header::Authorization, format!("Bearer {api_key}"));
+
+        json::from_value::<EmbeddingsData>(value.clone()).map_err(|e| {
+            Error::InvalidResponse(format!(
+                "can't parse embeddings ({e}): {}",
+                crate::error::truncate(&value.to_string(), 500)
+            ))
+        })
+    }
+
+    /// Sends request to LLM server.
+    pub async fn send(&self) -> Result<EmbeddingsData, Error> {
+        if self.input.is_empty() {
+            return Err(Error::EmptyInput);
+        }
+
+        let url = self.build_url();
+        let api_key = self.resolve_api_key();
+        let body = self.build_body();
+
+        let client = http::client(self.timeout, self.proxy.as_ref(), self.accept_invalid_certs)?;
+        let mut request = client.post(&url).json(&body);
+
+        // set api key (local servers work without it)
+        if !api_key.is_empty() {
+            request = match self.api_kind {
+                #[cfg(feature = "google")]
+                ApiKind::Google => request.header("x-goog-api-key", api_key),
+                // OpenAI and Voyage-like APIs
+                _ => request.bearer_auth(api_key),
+            };
         }
 
         let response = request.send().await?;
+        let status = response.status();
         let output = response.text().await?;
 
-        // check for an error
-        if let Some(e) = ResponseError::from_str(&output) {
-            return Err(Error::ResponseError(e).into());
+        // HTTP error with a readable message
+        if !status.is_success() {
+            return Err(Error::from_response(status.as_u16(), &output));
         }
 
-        // parse response
-        let embeddings = json::from_str(&output)?;
+        let value: JsonValue = json::from_str(&output).map_err(|e| {
+            Error::InvalidResponse(format!(
+                "response is not a JSON ({e}): {}",
+                crate::error::truncate(output.trim(), 500)
+            ))
+        })?;
 
-        Ok(embeddings)
+        // some servers answer 200 with an error payload
+        if let Some(e) = ResponseError::from_value(&value) {
+            return Err(Error::ResponseError(e));
+        }
+
+        self.parse_response(value)
     }
 }
 

@@ -1,205 +1,312 @@
-use super::*;
-use crate::api::*;
+//! Anthropic API (`/v1/messages`).
 
-use futures::StreamExt;
-use pearce::{Header, Method, Receiver};
-use std::collections::HashMap;
-use tokio::task::JoinHandle;
+use super::{Chunk, Completions, FinishReason, Response, Stream, Usage, stream::*};
+use crate::{Image, api::*, error::ResponseError, http, prelude::*, utils};
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct AnthropicCompletions(pub Completions);
+use reqwest::header::ACCEPT;
+use std::collections::BTreeMap;
 
-impl std::ops::Deref for AnthropicCompletions {
-    type Target = Completions;
-    fn deref(&self) -> &Self::Target {
-        &self.0
+const DEFAULT_MAX_TOKENS: i32 = 8192;
+const DEFAULT_VERSION: &str = "2023-06-01";
+
+pub(super) async fn send<'a>(
+    c: &Completions,
+    messages: &'a mut Messages,
+) -> Result<Stream<'a>, Error> {
+    let body = build_body(c, messages)?;
+    let key = c.resolve_api_key();
+    let version = c.api_version.as_deref().unwrap_or(DEFAULT_VERSION);
+
+    let mut request = c
+        .client()?
+        .post(c.url())
+        .header(ACCEPT, "text/event-stream")
+        .header("anthropic-version", version)
+        .json(&body);
+
+    if !key.is_empty() {
+        request = request.header("x-api-key", key);
     }
+
+    let response = http::check(request.send().await?).await?;
+    Ok(Stream::new(messages, response, Box::new(AnthropicDecoder::default())))
 }
 
-impl std::ops::DerefMut for AnthropicCompletions {
-    fn deref_mut(&mut self) -> &mut Self::Target {
-        &mut self.0
+// --- request ---
+
+fn build_body(c: &Completions, messages: &Messages) -> Result<JsonValue, Error> {
+    let (system, msgs) = convert_messages(messages)?;
+    let max_tokens = if c.max_tokens > 0 {
+        c.max_tokens
+    } else {
+        DEFAULT_MAX_TOKENS
+    };
+
+    let mut body = json!({
+        "model": c.model,
+        "max_tokens": max_tokens,
+        "messages": msgs,
+        "stream": true,
+        // Anthropic accepts temperature in 0..=1 only
+        "temperature": utils::f32_to_f64(c.temperature.clamp(0.0, 1.0)),
+    });
+
+    if !system.is_empty() {
+        body["system"] = json!(system);
     }
+
+    if let Some(schema) = &c.schema {
+        body["output_config"] = schema.to_anthropic_format()?;
+    }
+
+    if !c.tools.is_empty() {
+        let tools = c
+            .tools
+            .iter()
+            .map(|t| t.to_anthropic_format())
+            .collect::<Result<Vec<_>, _>>()?;
+        body["tools"] = json!(tools);
+    }
+
+    Ok(body)
 }
 
-impl_completions_builders!(AnthropicCompletions);
+/// Converts the dialog into `(system blocks, messages)`.
+///
+/// Anthropic has no `system` / `tool` roles: the system prompt is a top-level field and tool
+/// results are `tool_result` blocks of a user message.
+fn convert_messages(messages: &Messages) -> Result<(Vec<JsonValue>, Vec<JsonValue>), Error> {
+    let mut system = Vec::new();
+    let mut out: Vec<JsonValue> = Vec::new();
 
-impl AnthropicCompletions {
-    pub async fn send(&mut self, messages: Arc<Mutex<Messages>>) -> Result<Stream, Error> {
-        let url = self.build_url();
-
-        let mut data = json::to_value(&self.0)?;
-        let data_obj = data.as_object_mut().unwrap();
-        data_obj.remove("tokens_count");
-
-        let mut msgs_val = messages.lock().await.to_json()?;
-        if let Some(arr) = msgs_val.as_array_mut() {
-            for msg in arr {
-                if let Some(obj) = msg.as_object_mut() {
-                    obj.remove("tokens_count");
-                    obj.remove("timestamp");
+    for msg in messages.sendable() {
+        match msg.role {
+            Role::System => {
+                let text = msg.text();
+                if !text.is_empty() {
+                    system.push(json!({ "type": "text", "text": text }));
                 }
             }
-        }
-        data_obj.insert("messages".to_string(), msgs_val);
-        data_obj.insert("stream".to_string(), JsonValue::Bool(true));
 
-        if let Some(schema) = self.schema.take() {
-            data_obj.remove("schema");
-            data_obj.insert("output_config".to_string(), schema.to_anthropic_format()?);
-        }
+            Role::User => push_blocks(&mut out, "user", content_blocks(msg)?),
 
-        if !self.tools.is_empty() {
-            let mut tools_json = Vec::new();
-            for tool in &self.tools {
-                tools_json.push(tool.to_anthropic_format()?);
+            Role::Assistant => {
+                let mut blocks = content_blocks(msg)?;
+                for call in &msg.tool_calls {
+                    blocks.push(json!({
+                        "type": "tool_use",
+                        "id": call.id,
+                        "name": call.func.name,
+                        "input": call.arguments_value(),
+                    }));
+                }
+                push_blocks(&mut out, "assistant", blocks);
             }
-            data_obj.insert("tools".to_string(), JsonValue::Array(tools_json));
-        }
 
-        let api_version = self
-            .api_version
-            .take()
-            .unwrap_or_else(|| "2023-06-01".to_string());
-
-        let response = self
-            .build_client(Method::Post, &url)?
-            .header(Header::ContentType, "application/json")
-            .header(Header::Accept, "text/event-stream")
-            .header(
-                "x-api-key",
-                if let Some(key) = self.api_key.as_ref() {
-                    key
+            Role::Tool => {
+                let content = if msg.has_images() {
+                    json!(content_blocks(msg)?)
                 } else {
-                    ""
-                },
-            )
-            .header("anthropic-version", api_version)
-            .json(&data_obj)
-            .send()
-            .await?;
-
-        let bytes_stream = response.bytes_stream().map(|r| r.map_err(Into::into));
-        let reader = pearce::stream_reader::<ResponseChunk>(bytes_stream);
-        let (tx, rx) = mpsc::unbounded_channel();
-        let handle = Self::spawn_reader(reader, tx, messages);
-
-        Ok(Stream { rx, handle })
-    }
-
-    fn spawn_reader(
-        mut reader: Receiver<ResponseChunk>,
-        tx: mpsc::UnboundedSender<Result<Chunk, DynError>>,
-        messages: Arc<Mutex<Messages>>,
-    ) -> JoinHandle<()> {
-        tokio::spawn(async move {
-            let mut full_text = String::new();
-            let mut tool_calls = vec![];
-            let mut allocated_tool_ids = vec![];
-            let mut tool_buffers = HashMap::<usize, PartialToolCall>::new();
-
-            loop {
-                let res = tokio::select! {
-                    _ = tx.closed() => return,
-                    res = reader.recv() => res,
+                    json!(msg.text())
                 };
 
-                match res {
-                    Ok(Some(chunk)) => match chunk {
-                        ResponseChunk::Anthropic(anth) => {
-                            let idx = anth.index.unwrap_or(0);
+                let result = json!({
+                    "type": "tool_result",
+                    "tool_use_id": msg.tool_call_id,
+                    "content": content,
+                });
+                push_blocks(&mut out, "user", vec![result]);
+            }
+        }
+    }
 
-                            if let Some(block) = anth.content_block {
-                                if block.kind == "tool_use" {
-                                    let entry = tool_buffers.entry(idx).or_default();
-                                    entry.name = block.name;
-                                    if let Some(id) = block.id {
-                                        entry.id = id;
-                                    }
-                                }
-                            }
+    Ok((system, out))
+}
 
-                            if let Some(delta) = anth.delta {
-                                if let Some(t) = delta.text {
-                                    if !t.is_empty() {
-                                        full_text.push_str(&t);
-                                        if tx.send(Ok(Chunk::Text(t))).is_err() {
-                                            return;
-                                        }
-                                    }
-                                }
-                                if let Some(pj) = delta.partial_json {
-                                    tool_buffers.entry(idx).or_default().args_buf.push_str(&pj);
-                                }
-                            }
+/// Text (non-empty only: Anthropic rejects empty text blocks) and image blocks.
+fn content_blocks(msg: &Message) -> Result<Vec<JsonValue>, Error> {
+    let mut blocks = Vec::new();
 
-                            if anth.kind == "content_block_stop" {
-                                if let Some(buf) = tool_buffers.remove(&idx) {
-                                    Self::emit_tool(
-                                        buf,
-                                        &mut tool_calls,
-                                        &mut allocated_tool_ids,
-                                        &tx,
-                                    );
-                                }
-                            }
-                        }
-                        ResponseChunk::Error(err) => {
-                            let _ = tx
-                                .send(Err(
-                                    Error::ResponseError(ResponseError { error: err }).into()
-                                ));
-                            return;
-                        }
-                        _ => {}
-                    },
-                    Ok(None) => break,
-                    Err(e) => {
-                        let _ = tx.send(Err(e.into()));
-                        break;
-                    }
+    for part in &msg.content {
+        match part {
+            Content::Text { text } if text.is_empty() => {}
+            Content::Text { text } => blocks.push(json!({ "type": "text", "text": text })),
+            Content::Image { image, .. } => blocks.push(image_block(image)?),
+        }
+    }
+    Ok(blocks)
+}
+
+fn image_block(image: &Image) -> Result<JsonValue, Error> {
+    if let Some((mime, data)) = image.parts() {
+        Ok(json!({
+            "type": "image",
+            "source": { "type": "base64", "media_type": mime, "data": data }
+        }))
+    } else if image.is_remote() {
+        Ok(json!({ "type": "image", "source": { "type": "url", "url": image.url } }))
+    } else {
+        Err(Error::InvalidBase64Url)
+    }
+}
+
+/// Appends blocks to the last message if it has the same role (all tool results of one turn
+/// must be in a single user message), otherwise creates a new message.
+fn push_blocks(out: &mut Vec<JsonValue>, role: &str, blocks: Vec<JsonValue>) {
+    if blocks.is_empty() {
+        return;
+    }
+
+    if let Some(last) = out.last_mut()
+        && last["role"] == role
+        && let Some(arr) = last["content"].as_array_mut()
+    {
+        arr.extend(blocks);
+        return;
+    }
+
+    out.push(json!({ "role": role, "content": blocks }));
+}
+
+// --- response ---
+
+/// Anthropic stream decoder.
+#[derive(Default)]
+struct AnthropicDecoder {
+    tools: BTreeMap<usize, PartialToolCall>,
+    usage: Usage,
+    seq: usize,
+}
+
+impl AnthropicDecoder {
+    /// `input_tokens` doesn't include the cache, so it's added to get the real prompt size.
+    fn read_usage(&mut self, u: &JsonValue, out: &mut Response) {
+        let count = |key: &str| u.get(key).and_then(|v| v.as_u64()).map(|v| v as usize);
+
+        let cache_read = count("cache_read_input_tokens").unwrap_or(0);
+        let cache_write = count("cache_creation_input_tokens").unwrap_or(0);
+
+        if let Some(input) = count("input_tokens").filter(|&n| n > 0) {
+            self.usage.prompt_tokens = input + cache_read + cache_write;
+            self.usage.cached_tokens = cache_read;
+        }
+        // usage of `message_delta` is cumulative
+        if let Some(output) = count("output_tokens") {
+            self.usage.completion_tokens = output;
+        }
+
+        self.usage.total_tokens = self.usage.prompt_tokens + self.usage.completion_tokens;
+        out.usage = Some(self.usage.clone());
+    }
+
+    fn finish_tool(&mut self, idx: usize) -> Option<Chunk> {
+        let tool = self.tools.remove(&idx)?;
+        tool.finish(&mut self.seq).map(Chunk::Tool)
+    }
+}
+
+fn str_at<'v>(v: &'v JsonValue, key: &str) -> Option<&'v str> {
+    v.get(key).and_then(|s| s.as_str()).filter(|s| !s.is_empty())
+}
+
+impl Decoder for AnthropicDecoder {
+    fn feed(&mut self, event: &JsonValue, out: &mut Response) -> Result<Vec<Chunk>, Error> {
+        if let Some(err) = ResponseError::from_event(event) {
+            return Err(Error::ResponseError(err));
+        }
+
+        let kind = event.get("type").and_then(|t| t.as_str()).unwrap_or("");
+        let idx = event.get("index").and_then(|i| i.as_u64()).unwrap_or(0) as usize;
+        let mut chunks = Vec::new();
+
+        match kind {
+            "message_start" => {
+                if let Some(usage) = event.pointer("/message/usage") {
+                    self.read_usage(usage, out);
                 }
             }
 
-            for (_, buf) in tool_buffers.drain() {
-                Self::emit_tool(buf, &mut tool_calls, &mut allocated_tool_ids, &tx);
+            "content_block_start" => {
+                let Some(block) = event.get("content_block") else {
+                    return Ok(chunks);
+                };
+
+                match block.get("type").and_then(|t| t.as_str()) {
+                    Some("tool_use") => {
+                        let tool = PartialToolCall {
+                            id: str_at(block, "id").unwrap_or("").to_string(),
+                            name: str_at(block, "name").unwrap_or("").to_string(),
+                            args_buf: String::new(),
+                        };
+                        self.tools.insert(idx, tool);
+                    }
+                    Some("text") => {
+                        if let Some(text) = str_at(block, "text") {
+                            chunks.push(Chunk::Text(text.to_string()));
+                        }
+                    }
+                    Some("thinking") => {
+                        if let Some(text) = str_at(block, "thinking") {
+                            out.reasoning.push_str(text);
+                        }
+                    }
+                    // redacted thinking, server tools, ...
+                    _ => {}
+                }
             }
 
-            let mut lock = messages.lock().await;
-            lock.add_assistant(vec![full_text.into()], tool_calls);
-            for id in allocated_tool_ids {
-                lock.push_str(Some(&id), "");
+            "content_block_delta" => {
+                let Some(delta) = event.get("delta") else {
+                    return Ok(chunks);
+                };
+
+                match delta.get("type").and_then(|t| t.as_str()) {
+                    Some("text_delta") => {
+                        if let Some(text) = str_at(delta, "text") {
+                            chunks.push(Chunk::Text(text.to_string()));
+                        }
+                    }
+                    Some("thinking_delta") => {
+                        if let Some(text) = str_at(delta, "thinking") {
+                            out.reasoning.push_str(text);
+                        }
+                    }
+                    Some("input_json_delta") => {
+                        if let Some(json) = str_at(delta, "partial_json")
+                            && let Some(tool) = self.tools.get_mut(&idx)
+                        {
+                            tool.args_buf.push_str(json);
+                        }
+                    }
+                    // signature_delta, citations_delta
+                    _ => {}
+                }
             }
-        })
+
+            "content_block_stop" => chunks.extend(self.finish_tool(idx)),
+
+            "message_delta" => {
+                if let Some(reason) = event.pointer("/delta/stop_reason").and_then(|r| r.as_str()) {
+                    out.finish_reason = Some(FinishReason::from_anthropic(reason));
+                }
+                if let Some(usage) = event.get("usage") {
+                    self.read_usage(usage, out);
+                }
+            }
+
+            // "message_stop", "ping" and unknown events:
+            _ => {}
+        }
+
+        Ok(chunks)
     }
 
-    fn emit_tool(
-        buf: PartialToolCall,
-        tool_calls: &mut Vec<ToolCall>,
-        allocated_tool_ids: &mut Vec<String>,
-        tx: &mpsc::UnboundedSender<Result<Chunk, DynError>>,
-    ) {
-        if buf.name.is_empty() {
-            return;
-        }
-        let final_id = if buf.id.is_empty() {
-            format!("call_{}", buf.name)
-        } else {
-            buf.id
-        };
-
-        allocated_tool_ids.push(final_id.clone());
-
-        let tool = ToolCall {
-            id: final_id,
-            kind: "function".to_string(),
-            func: ToolCallFunction {
-                name: buf.name,
-                json_str: buf.args_buf,
-            },
-        };
-
-        tool_calls.push(tool.clone());
-        let _ = tx.send(Ok(Chunk::Tool(tool)));
+    fn finish(&mut self, _out: &mut Response) -> Vec<Chunk> {
+        // the connection was closed before `content_block_stop`:
+        let indexes: Vec<usize> = self.tools.keys().copied().collect();
+        indexes
+            .into_iter()
+            .filter_map(|idx| self.finish_tool(idx))
+            .collect()
     }
 }

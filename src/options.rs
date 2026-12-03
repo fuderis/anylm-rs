@@ -27,6 +27,10 @@ pub struct Options {
     #[serde(default)]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub temperature: Option<f32>,
+
+    #[serde(default)]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub context_limit: Option<usize>,
 }
 
 impl Options {
@@ -86,6 +90,11 @@ impl Options {
 
     pub fn temperature(mut self, temp: f32) -> Self {
         self.temperature = Some(temp);
+        self
+    }
+
+    pub fn context_limit(mut self, tokens: usize) -> Self {
+        self.context_limit = Some(tokens);
         self
     }
 }

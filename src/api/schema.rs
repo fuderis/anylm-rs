@@ -29,6 +29,11 @@ impl JsonSchemaKind {
         matches!(self, Self::String)
     }
 
+    /// Returns true if this is `number` schema
+    pub fn is_number(&self) -> bool {
+        matches!(self, Self::Number)
+    }
+
     /// Returns true if this is `integer` schema
     pub fn is_integer(&self) -> bool {
         matches!(self, Self::Integer)
@@ -50,6 +55,9 @@ impl Default for JsonSchemaKind {
         Self::Object
     }
 }
+
+/// Short alias of [`JsonSchema`]: `Schema::object("..").required_property(..)`.
+pub type Schema = JsonSchema;
 
 /// The JSON-schema property
 #[derive(Debug, Default, Clone, Serialize, Deserialize)]
@@ -179,12 +187,24 @@ impl JsonSchema {
     }
 
     /// Adds the object property schema
-    pub fn property(mut self, name: impl Into<String>, schema: JsonSchema, required: bool) -> Self {
+    pub fn property(
+        mut self,
+        name: impl Into<String>,
+        mut schema: JsonSchema,
+        required: bool,
+    ) -> Self {
         let name = name.into();
         let reqs = self.required.get_or_insert_default();
 
+        // the explicit flag always wins over the one that came with the schema
+        // (e.g. from `Option<T>`), otherwise `sanitize_json_schema` would
+        // silently make the property required again
+        schema.optional = Some(!required);
+
         if required {
             reqs.insert(name.clone());
+        } else {
+            reqs.remove(&name);
         }
 
         self.properties
@@ -219,12 +239,22 @@ impl JsonSchema {
 }
 
 impl JsonSchema {
-    /// Converts into `OpenAI` format
+    /// Converts into `OpenAI` format (for OpenAI-compatible servers: LM Studio, OpenRouter, ...).
+    ///
+    /// Optional properties are left out of `required`.
     pub fn to_openai_format(&self) -> Result<JsonValue, Error> {
+        self.to_openai_format_for(false)
+    }
+
+    /// Converts into `OpenAI` format.
+    ///
+    /// With `official = true` the schema satisfies the OpenAI *strict* mode: every property
+    /// is listed in `required`, and optional ones become nullable (`["string", "null"]`).
+    pub fn to_openai_format_for(&self, official: bool) -> Result<JsonValue, Error> {
         let mut schema_json = self.to_json_schema()?;
 
         // OpenAI Strict requires `additionalProperties: false`, `properties`, and `required` on ALL object levels
-        Self::apply_openai_strict_rules(&mut schema_json);
+        Self::apply_openai_strict_rules(&mut schema_json, official);
 
         Ok(json!({
             "type": "json_schema",
@@ -237,45 +267,143 @@ impl JsonSchema {
     }
 
     /// Recursively applies OpenAI Strict Mode rules to all levels of the schema
-    fn apply_openai_strict_rules(value: &mut JsonValue) {
-        if let Some(obj) = value.as_object_mut() {
-            if obj.get("type").and_then(|t| t.as_str()) == Some("object") {
-                // 1. Every object MUST have additionalProperties: false
-                obj.insert("additionalProperties".to_string(), json!(false));
+    fn apply_openai_strict_rules(value: &mut JsonValue, official: bool) {
+        let Some(obj) = value.as_object_mut() else {
+            return;
+        };
 
-                // 2. Every object MUST have "properties"
-                if !obj.contains_key("properties") {
-                    obj.insert("properties".to_string(), json!({}));
-                }
+        if obj.get("type").and_then(|t| t.as_str()) == Some("object") {
+            // 1. Every object MUST have additionalProperties: false
+            obj.insert("additionalProperties".to_string(), json!(false));
 
-                // 3. Every object MUST have "required" (even if empty)
-                if !obj.contains_key("required") {
-                    obj.insert("required".to_string(), json!([]));
-                }
+            // 2. Every object MUST have "properties"
+            if !obj.contains_key("properties") {
+                obj.insert("properties".to_string(), json!({}));
             }
 
-            // Recursively process object properties
-            if let Some(props) = obj.get_mut("properties").and_then(|p| p.as_object_mut()) {
-                for prop in props.values_mut() {
-                    Self::apply_openai_strict_rules(prop);
-                }
+            // 3. Every object MUST have "required" (even if empty)
+            if !obj.contains_key("required") {
+                obj.insert("required".to_string(), json!([]));
             }
 
-            // Recursively process array items
-            if let Some(items) = obj.get_mut("items") {
-                Self::apply_openai_strict_rules(items);
+            // 4. (official API) all properties are required, optional ones are nullable
+            if official {
+                let names: Vec<String> = obj
+                    .get("properties")
+                    .and_then(|p| p.as_object())
+                    .map(|p| p.keys().cloned().collect())
+                    .unwrap_or_default();
+
+                let required: HashSet<String> = obj
+                    .get("required")
+                    .and_then(|r| r.as_array())
+                    .map(|r| {
+                        r.iter()
+                            .filter_map(|v| v.as_str().map(str::to_string))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+
+                if let Some(props) = obj.get_mut("properties").and_then(|p| p.as_object_mut()) {
+                    for (name, prop) in props.iter_mut() {
+                        if !required.contains(name) {
+                            Self::make_nullable(prop);
+                        }
+                    }
+                }
+
+                let mut all = names;
+                all.sort();
+                obj.insert("required".to_string(), json!(all));
+            }
+        }
+
+        // Recursively process object properties
+        if let Some(props) = obj.get_mut("properties").and_then(|p| p.as_object_mut()) {
+            for prop in props.values_mut() {
+                Self::apply_openai_strict_rules(prop, official);
+            }
+        }
+
+        // Recursively process array items
+        if let Some(items) = obj.get_mut("items") {
+            Self::apply_openai_strict_rules(items, official);
+        }
+    }
+
+    /// Turns `"type": "string"` into `"type": ["string", "null"]` (and adds `null` to enums).
+    fn make_nullable(value: &mut JsonValue) {
+        let Some(obj) = value.as_object_mut() else {
+            return;
+        };
+
+        match obj.get("type").cloned() {
+            Some(JsonValue::String(t)) if t != "null" => {
+                obj.insert("type".to_string(), json!([t, "null"]));
+            }
+            Some(JsonValue::Array(mut types)) => {
+                if !types.iter().any(|t| t == "null") {
+                    types.push(json!("null"));
+                    obj.insert("type".to_string(), JsonValue::Array(types));
+                }
+            }
+            _ => {}
+        }
+
+        if let Some(JsonValue::Array(variants)) = obj.get_mut("enum") {
+            if !variants.iter().any(|v| v.is_null()) {
+                variants.push(JsonValue::Null);
             }
         }
     }
 
-    /// Converts into `Anthropic` (and others) format (output_config)
+    /// Recursively sets `additionalProperties: false` on every object schema.
+    fn forbid_additional_properties(value: &mut JsonValue) {
+        let Some(obj) = value.as_object_mut() else {
+            return;
+        };
+
+        if obj.get("type").and_then(|t| t.as_str()) == Some("object") {
+            obj.insert("additionalProperties".to_string(), json!(false));
+        }
+
+        if let Some(props) = obj.get_mut("properties").and_then(|p| p.as_object_mut()) {
+            for prop in props.values_mut() {
+                Self::forbid_additional_properties(prop);
+            }
+        }
+
+        if let Some(items) = obj.get_mut("items") {
+            Self::forbid_additional_properties(items);
+        }
+    }
+
+    /// Recursively removes the keys that the target API rejects.
+    pub(crate) fn strip_keys(value: &mut JsonValue, keys: &[&str]) {
+        match value {
+            JsonValue::Object(obj) => {
+                for key in keys {
+                    obj.remove(*key);
+                }
+                for v in obj.values_mut() {
+                    Self::strip_keys(v, keys);
+                }
+            }
+            JsonValue::Array(arr) => {
+                for v in arr {
+                    Self::strip_keys(v, keys);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Converts into `Anthropic` format (output_config)
     pub fn to_anthropic_format(&self) -> Result<JsonValue, Error> {
         let mut schema_json = self.to_json_schema()?;
 
-        // For most APIs, explicitly prohibit additional properties:
-        if let Some(obj) = schema_json.as_object_mut() {
-            obj.insert("additionalProperties".to_string(), json!(false));
-        }
+        // Anthropic requires `additionalProperties: false` on every object level:
+        Self::forbid_additional_properties(&mut schema_json);
 
         Ok(json!({
             "format": {
@@ -287,7 +415,10 @@ impl JsonSchema {
 
     /// Converts into `Google` format
     pub fn to_google_format(&self) -> Result<JsonValue, Error> {
-        let schema_json = self.to_json_schema()?;
+        let mut schema_json = self.to_json_schema()?;
+
+        // Gemini doesn't know `additionalProperties`:
+        Self::strip_keys(&mut schema_json, &["additionalProperties"]);
 
         // Google requires a MIME type to activate JSON mode:
         Ok(json!({
@@ -308,56 +439,60 @@ impl JsonSchema {
 
     /// Recursively purging the `optional` field and filling in the `required` field
     pub fn sanitize_json_schema(value: &mut JsonValue) {
-        if let Some(obj) = value.as_object_mut() {
-            // renaming `variants` field into `enum`:
-            if let Some(variants_value) = obj.remove("variants") {
-                obj.insert("enum".to_string(), variants_value);
-            }
+        let Some(obj) = value.as_object_mut() else {
+            return;
+        };
 
-            // handling nesting in items (for arrays):
-            if let Some(items) = obj.get_mut("items") {
-                Self::sanitize_json_schema(items);
-            }
+        // the `optional` flag is only meaningful to the parent object, which has already
+        // read it (see below) - it must never leak into the final JSON:
+        obj.remove("optional");
 
-            // extracting the required list or creating a new one:
-            let mut required_set: HashSet<String> = obj
-                .get("required")
-                .and_then(|v| v.as_array())
-                .map(|arr| {
-                    arr.iter()
-                        .filter_map(|v| v.as_str().map(|s| s.to_string()))
-                        .collect()
-                })
-                .unwrap_or_default();
+        // renaming `variants` field into `enum`:
+        if let Some(variants_value) = obj.remove("variants") {
+            obj.insert("enum".to_string(), variants_value);
+        }
 
-            // processing object properties:
-            if let Some(props) = obj.get_mut("properties").and_then(|p| p.as_object_mut()) {
-                for (name, prop) in props.iter_mut() {
-                    // RECURSION: cleaning nested objects before looking at their flag:
-                    Self::sanitize_json_schema(prop);
+        // handling nesting in items (for arrays):
+        if let Some(items) = obj.get_mut("items") {
+            Self::sanitize_json_schema(items);
+        }
 
-                    if let Some(prop_obj) = prop.as_object_mut() {
-                        // removing the optional flag:
-                        let is_optional = prop_obj
-                            .remove("optional")
-                            .and_then(|v| v.as_bool())
-                            .unwrap_or(false);
+        // extracting the required list or creating a new one:
+        let mut required_set: HashSet<String> = obj
+            .get("required")
+            .and_then(|v| v.as_array())
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|v| v.as_str().map(|s| s.to_string()))
+                    .collect()
+            })
+            .unwrap_or_default();
 
-                        if !is_optional {
-                            required_set.insert(name.clone());
-                        }
-                    }
-                }
+        let is_object = obj.get("type").and_then(|t| t.as_str()) == Some("object");
 
-                // write the updated required back to the object:
-                let mut final_required: Vec<_> = required_set.into_iter().collect();
-                final_required.sort();
-                obj.insert("required".to_string(), serde_json::json!(final_required));
-            } else if obj.get("type").and_then(|t| t.as_str()) == Some("object") {
-                if !obj.contains_key("required") {
-                    obj.insert("required".to_string(), json!([]));
+        // processing object properties:
+        if let Some(props) = obj.get_mut("properties").and_then(|p| p.as_object_mut()) {
+            for (name, prop) in props.iter_mut() {
+                // reading the flag BEFORE the recursion removes it:
+                let is_optional = prop
+                    .get("optional")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+
+                Self::sanitize_json_schema(prop);
+
+                // names listed in `required` explicitly stay there
+                if !is_optional {
+                    required_set.insert(name.clone());
                 }
             }
+
+            // write the updated required back to the object:
+            let mut final_required: Vec<_> = required_set.into_iter().collect();
+            final_required.sort();
+            obj.insert("required".to_string(), json!(final_required));
+        } else if is_object && !obj.contains_key("required") {
+            obj.insert("required".to_string(), json!([]));
         }
     }
 }

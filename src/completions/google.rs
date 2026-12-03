@@ -1,194 +1,320 @@
-use super::*;
-use crate::api::*;
+//! Google Gemini API (`:streamGenerateContent`).
 
-use futures::StreamExt;
-use pearce::{Header, Method, Receiver};
-use tokio::task::JoinHandle;
+use super::{Chunk, Completions, FinishReason, Response, Stream, Usage, stream::*};
+use crate::{Image, api::*, error::ResponseError, http, prelude::*, utils};
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct GoogleCompletions(pub Completions);
+use reqwest::header::ACCEPT;
 
-impl std::ops::Deref for GoogleCompletions {
-    type Target = Completions;
-    fn deref(&self) -> &Self::Target {
-        &self.0
+pub(super) async fn send<'a>(
+    c: &Completions,
+    messages: &'a mut Messages,
+) -> Result<Stream<'a>, Error> {
+    let body = build_body(c, messages)?;
+    let key = c.resolve_api_key();
+
+    let mut request = c
+        .client()?
+        .post(c.url())
+        .header(ACCEPT, "text/event-stream")
+        .json(&body);
+
+    if !key.is_empty() {
+        request = request.header("x-goog-api-key", key);
+    }
+
+    let response = http::check(request.send().await?).await?;
+    Ok(Stream::new(messages, response, Box::new(GoogleDecoder::default())))
+}
+
+// --- request ---
+
+fn build_body(c: &Completions, messages: &Messages) -> Result<JsonValue, Error> {
+    let (system, contents) = convert_messages(messages)?;
+
+    let mut config = json!({
+        // Gemini accepts temperature in 0..=2 only
+        "temperature": utils::f32_to_f64(c.temperature.clamp(0.0, 2.0)),
+    });
+
+    if c.max_tokens > 0 {
+        config["maxOutputTokens"] = json!(c.max_tokens);
+    }
+
+    if let Some(schema) = &c.schema
+        && let Some(extra) = schema.to_google_format()?.as_object()
+    {
+        for (key, value) in extra {
+            config[key.as_str()] = value.clone();
+        }
+    }
+
+    // Gemini rejects unknown fields, so only the documented ones are sent:
+    let mut body = json!({
+        "contents": contents,
+        "generationConfig": config,
+    });
+
+    if let Some(system) = system {
+        body["system_instruction"] = system;
+    }
+
+    if !c.tools.is_empty() {
+        let declarations = c
+            .tools
+            .iter()
+            .map(declaration)
+            .collect::<Result<Vec<_>, _>>()?;
+
+        body["tools"] = json!([{ "function_declarations": declarations }]);
+    }
+
+    Ok(body)
+}
+
+/// Function declaration of one tool.
+fn declaration(tool: &Tool) -> Result<JsonValue, Error> {
+    let mut decl = tool.to_json_tool()?;
+    JsonSchema::strip_keys(&mut decl, &["additionalProperties"]);
+
+    // Gemini rejects objects without properties: a tool without arguments has no `parameters`
+    let no_params = decl
+        .pointer("/parameters/properties")
+        .and_then(|p| p.as_object())
+        .is_none_or(|p| p.is_empty());
+
+    if no_params && let Some(obj) = decl.as_object_mut() {
+        obj.remove("parameters");
+    }
+
+    Ok(decl)
+}
+
+/// Converts the dialog into `(system_instruction, contents)`.
+///
+/// Gemini has only `user` / `model` roles: tool results are `functionResponse` parts of a user
+/// content, and they need the function *name*, which a tool message doesn't have (only the call id).
+fn convert_messages(messages: &Messages) -> Result<(Option<JsonValue>, Vec<JsonValue>), Error> {
+    let names: HashMap<&str, &str> = messages
+        .sendable()
+        .flat_map(|m| &m.tool_calls)
+        .map(|call| (call.id.as_str(), call.func.name.as_str()))
+        .collect();
+
+    let mut system: Vec<JsonValue> = Vec::new();
+    let mut out: Vec<JsonValue> = Vec::new();
+
+    for msg in messages.sendable() {
+        match msg.role {
+            Role::System => {
+                let text = msg.text();
+                if !text.is_empty() {
+                    system.push(json!({ "text": text }));
+                }
+            }
+
+            Role::User => push_parts(&mut out, "user", content_parts(msg)?),
+
+            Role::Assistant => {
+                let mut parts = content_parts(msg)?;
+                for call in &msg.tool_calls {
+                    parts.push(json!({
+                        "functionCall": {
+                            "name": call.func.name,
+                            "args": call.arguments_value(),
+                        }
+                    }));
+                }
+                push_parts(&mut out, "model", parts);
+            }
+
+            Role::Tool => {
+                let name = names
+                    .get(msg.tool_call_id.as_str())
+                    .copied()
+                    .unwrap_or(msg.tool_call_id.as_str());
+
+                let mut parts = vec![json!({
+                    "functionResponse": {
+                        "name": name,
+                        "response": tool_result(&msg.text()),
+                    }
+                })];
+
+                for part in &msg.content {
+                    if let Content::Image { image, .. } = part {
+                        parts.push(image_part(image)?);
+                    }
+                }
+                push_parts(&mut out, "user", parts);
+            }
+        }
+    }
+
+    let system = (!system.is_empty()).then(|| json!({ "parts": system }));
+    Ok((system, out))
+}
+
+/// Text (non-empty only) and image parts.
+fn content_parts(msg: &Message) -> Result<Vec<JsonValue>, Error> {
+    let mut parts = Vec::new();
+
+    for part in &msg.content {
+        match part {
+            Content::Text { text } if text.is_empty() => {}
+            Content::Text { text } => parts.push(json!({ "text": text })),
+            Content::Image { image, .. } => parts.push(image_part(image)?),
+        }
+    }
+    Ok(parts)
+}
+
+fn image_part(image: &Image) -> Result<JsonValue, Error> {
+    match image.parts() {
+        Some((mime, data)) => Ok(json!({ "inline_data": { "mime_type": mime, "data": data } })),
+        None if image.is_remote() => Err(Error::Unsupported(
+            "the Google API can't load remote image urls, use a base64 data url \
+             (Image::from_file / Image::from_base64)"
+                .to_string(),
+        )),
+        None => Err(Error::InvalidBase64Url),
     }
 }
 
-impl std::ops::DerefMut for GoogleCompletions {
-    fn deref_mut(&mut self) -> &mut Self::Target {
-        &mut self.0
+/// `functionResponse.response` must be an object.
+fn tool_result(text: &str) -> JsonValue {
+    match json::from_str::<JsonValue>(text.trim()) {
+        Ok(v) if v.is_object() => v,
+        _ => json!({ "result": text }),
     }
 }
 
-impl_completions_builders!(GoogleCompletions);
+/// Appends parts to the last content if it has the same role (all function responses of one
+/// turn must be in a single content), otherwise creates a new content.
+fn push_parts(out: &mut Vec<JsonValue>, role: &str, parts: Vec<JsonValue>) {
+    if parts.is_empty() {
+        return;
+    }
 
-impl GoogleCompletions {
-    pub async fn send(&mut self, messages: Arc<Mutex<Messages>>) -> Result<Stream, Error> {
-        let url = self.build_url();
+    if let Some(last) = out.last_mut()
+        && last["role"] == role
+        && let Some(arr) = last["parts"].as_array_mut()
+    {
+        arr.extend(parts);
+        return;
+    }
 
-        let mut data = json::to_value(&self.0)?;
-        let data_obj = data.as_object_mut().unwrap();
-        data_obj.remove("tokens_count");
-        data_obj.remove("model");
-        data_obj.insert("stream".to_string(), JsonValue::Bool(true));
+    out.push(json!({ "role": role, "parts": parts }));
+}
 
-        let raw_messages = messages.lock().await.to_json()?;
-        if let Some(msg_array) = raw_messages.as_array() {
-            let contents: Vec<JsonValue> = msg_array
-                .iter()
-                .map(|m| {
-                    json!({
-                        "role": if m["role"] == "assistant" { "model" } else { "user" },
-                        "parts": m["content"]
-                    })
-                })
-                .collect();
-            data_obj.insert("contents".to_string(), json!(contents));
+// --- response ---
+
+/// Google Gemini stream decoder.
+#[derive(Default)]
+struct GoogleDecoder {
+    has_tool_calls: bool,
+    seq: usize,
+}
+
+fn number(v: Option<&JsonValue>) -> usize {
+    v.and_then(|v| v.as_u64()).unwrap_or(0) as usize
+}
+
+impl Decoder for GoogleDecoder {
+    fn feed(&mut self, event: &JsonValue, out: &mut Response) -> Result<Vec<Chunk>, Error> {
+        if let Some(err) = ResponseError::from_event(event) {
+            return Err(Error::ResponseError(err));
         }
 
-        if let Some(schema) = self.schema.take() {
-            data_obj.remove("schema");
-            let google_config = schema.to_google_format()?;
+        // the prompt itself was rejected:
+        if let Some(reason) = event
+            .pointer("/promptFeedback/blockReason")
+            .and_then(|r| r.as_str())
+        {
+            let details = event
+                .pointer("/promptFeedback/blockReasonMessage")
+                .and_then(|r| r.as_str())
+                .map(|m| format!(": {m}"))
+                .unwrap_or_default();
 
-            if let Some(config) = data_obj
-                .get_mut("generationConfig")
-                .and_then(|c| c.as_object_mut())
-            {
-                if let Some(obj) = google_config.as_object() {
-                    for (k, v) in obj {
-                        config.insert(k.clone(), v.clone());
+            return Err(Error::Blocked(format!("prompt blocked ({reason}){details}")));
+        }
+
+        let mut chunks = Vec::new();
+
+        let candidate = event
+            .get("candidates")
+            .and_then(|c| c.as_array())
+            .and_then(|c| c.first());
+
+        if let Some(candidate) = candidate {
+            let parts = candidate.pointer("/content/parts").and_then(|p| p.as_array());
+
+            for part in parts.into_iter().flatten() {
+                if let Some(call) = part.get("functionCall") {
+                    chunks.extend(self.tool_call(call));
+                } else if let Some(text) = part.get("text").and_then(|t| t.as_str())
+                    && !text.is_empty()
+                {
+                    if part.get("thought").and_then(|t| t.as_bool()).unwrap_or(false) {
+                        out.reasoning.push_str(text);
+                    } else {
+                        chunks.push(Chunk::Text(text.to_string()));
                     }
                 }
-            } else {
-                data_obj.insert("generationConfig".to_string(), google_config);
+            }
+
+            if let Some(reason) = candidate.get("finishReason").and_then(|r| r.as_str()) {
+                out.finish_reason = Some(FinishReason::from_google(reason, self.has_tool_calls));
             }
         }
 
-        if !self.tools.is_empty() {
-            let mut tools_json = Vec::new();
-            for tool in &self.tools {
-                let formatted_tool = tool.to_google_format()?;
-                if tools_json.is_empty() {
-                    tools_json.push(formatted_tool);
-                } else if let Some(first_tool) = tools_json.get_mut(0) {
-                    if let Some(decls) = first_tool
-                        .get_mut("function_declarations")
-                        .and_then(|d| d.as_array_mut())
-                    {
-                        let tool_val = tool.to_json_tool()?;
-                        decls.push(tool_val);
-                    }
-                }
-            }
-            data_obj.insert("tools".to_string(), JsonValue::Array(tools_json));
-        }
+        // usage is cumulative: the latest value wins
+        if let Some(u) = event.get("usageMetadata").filter(|u| u.is_object()) {
+            let prompt = number(u.get("promptTokenCount"));
+            let candidates = number(u.get("candidatesTokenCount"));
+            let thoughts = number(u.get("thoughtsTokenCount"));
+            let total = number(u.get("totalTokenCount"));
 
-        let response = self
-            .build_client(Method::Post, &url)?
-            .header(Header::ContentType, "application/json")
-            .header(Header::Accept, "text/event-stream")
-            .header(
-                "x-goog-api-key",
-                if let Some(key) = self.api_key.as_ref() {
-                    key
+            out.usage = Some(Usage {
+                prompt_tokens: prompt,
+                completion_tokens: candidates + thoughts,
+                total_tokens: if total > 0 {
+                    total
                 } else {
-                    ""
+                    prompt + candidates + thoughts
                 },
-            )
-            .json(&data_obj)
-            .send()
-            .await?;
+                cached_tokens: number(u.get("cachedContentTokenCount")),
+                reasoning_tokens: thoughts,
+            });
+        }
 
-        let bytes_stream = response.bytes_stream().map(|r| r.map_err(Into::into));
-        let reader = pearce::stream_reader::<ResponseChunk>(bytes_stream);
-        let (tx, rx) = mpsc::unbounded_channel();
-        let handle = Self::spawn_reader(reader, tx, messages);
-
-        Ok(Stream { rx, handle })
+        Ok(chunks)
     }
 
-    fn spawn_reader(
-        mut reader: Receiver<ResponseChunk>,
-        tx: mpsc::UnboundedSender<Result<Chunk, DynError>>,
-        messages: Arc<Mutex<Messages>>,
-    ) -> JoinHandle<()> {
-        tokio::spawn(async move {
-            let mut full_text = String::new();
-            let mut tool_calls = vec![];
-            let mut allocated_tool_ids = vec![];
+    fn finish(&mut self, _out: &mut Response) -> Vec<Chunk> {
+        Vec::new()
+    }
+}
 
-            loop {
-                let res = tokio::select! {
-                    _ = tx.closed() => return,
-                    res = reader.recv() => res,
-                };
+impl GoogleDecoder {
+    /// Gemini sends function calls whole (not in pieces).
+    fn tool_call(&mut self, call: &JsonValue) -> Option<Chunk> {
+        let tool = PartialToolCall {
+            id: call
+                .get("id")
+                .and_then(|i| i.as_str())
+                .unwrap_or("")
+                .to_string(),
+            name: call
+                .get("name")
+                .and_then(|n| n.as_str())
+                .unwrap_or("")
+                .to_string(),
+            args_buf: call.get("args").map(|a| a.to_string()).unwrap_or_default(),
+        };
 
-                match res {
-                    Ok(Some(chunk)) => match chunk {
-                        ResponseChunk::Google(google) => {
-                            for cand in google.candidates {
-                                if let Some(content) = cand.content {
-                                    for part in content.parts {
-                                        match part {
-                                            GeminiPart::Text { text } => {
-                                                if !text.is_empty() {
-                                                    full_text.push_str(&text);
-                                                    if tx.send(Ok(Chunk::Text(text))).is_err() {
-                                                        return;
-                                                    }
-                                                }
-                                            }
-                                            GeminiPart::FunctionCall { function_call } => {
-                                                let tool_name = function_call.name;
-                                                let final_id =
-                                                    function_call.id.unwrap_or_else(|| {
-                                                        format!("call_{}", tool_name)
-                                                    });
-
-                                                allocated_tool_ids.push(final_id.clone());
-
-                                                let tool = ToolCall {
-                                                    id: final_id,
-                                                    kind: "function".to_string(),
-                                                    func: ToolCallFunction {
-                                                        name: tool_name,
-                                                        json_str: function_call.args.to_string(),
-                                                    },
-                                                };
-
-                                                tool_calls.push(tool.clone());
-                                                if tx.send(Ok(Chunk::Tool(tool))).is_err() {
-                                                    return;
-                                                }
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                        ResponseChunk::Error(err) => {
-                            let _ = tx
-                                .send(Err(
-                                    Error::ResponseError(ResponseError { error: err }).into()
-                                ));
-                            return;
-                        }
-                        _ => {}
-                    },
-                    Ok(None) => break,
-                    Err(e) => {
-                        let _ = tx.send(Err(e.into()));
-                        break;
-                    }
-                }
-            }
-
-            let mut lock = messages.lock().await;
-            lock.add_assistant(vec![full_text.into()], tool_calls);
-            for id in allocated_tool_ids {
-                lock.push_str(Some(&id), "");
-            }
-        })
+        let call = tool.finish(&mut self.seq)?;
+        self.has_tool_calls = true;
+        Some(Chunk::Tool(call))
     }
 }

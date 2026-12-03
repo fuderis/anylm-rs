@@ -1,9 +1,8 @@
 #![cfg(feature = "derive")]
 
 use anylm::{
-    Schema,
-    api::{IntoSchema, JsonSchema, Messages},
-    completions::{Chunk, Completions},
+    Completions, Messages, Schema,
+    api::{IntoSchema, JsonSchema},
 };
 use serde::Deserialize;
 use std::collections::HashMap;
@@ -49,39 +48,28 @@ pub struct DeveloperProfile {
     pub tool_ratings: HashMap<String, u8>,
 }
 
-#[atoman::main]
+#[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-    let messages = Messages::new()
-        .user(vec![
-            "Создай профиль для Senior Backend разработчика по имени Иван Иванов. ".into(),
-            "Он отлично знает Rust (6 лет) и Docker (4 года). ".into(),
-            "Контакты: ivan@example.com, телефон не указан. ".into(),
-            "Оцени его владение Git на 9 из 10, а Linux на 8 из 10.".into(),
-        ])
-        .wrap();
+    let mut messages = Messages::new().user(concat!(
+        "Создай профиль для Senior Backend разработчика по имени Иван Иванов. ",
+        "Он отлично знает Rust (6 лет) и Docker (4 года). ",
+        "Контакты: ivan@example.com, телефон не указан. ",
+        "Оцени его владение Git на 9 из 10, а Linux на 8 из 10."
+    ));
 
     // Генерация структуры JsonSchema через метод трейта IntoSchema::schema()
     let schema: JsonSchema = DeveloperProfile::schema();
     dbg!(&schema);
 
-    let mut response = Completions::openai()
+    let response = Completions::openai()
         .base_url("https://routerai.ru/api")
         .read_key("ROUTERAI_API_KEY")?
         .model("qwen/qwen3-coder-next")
         .schema(schema)
-        .send(messages)
+        .complete(&mut messages)
         .await?;
 
-    let mut full_json_response = String::new();
-
-    while let Some(chunk) = response.next().await {
-        if let Chunk::Text(text) = chunk? {
-            full_json_response.push_str(&text);
-        }
-    }
-    println!();
-
-    let profile: DeveloperProfile = serde_json::from_str(&full_json_response)?;
+    let profile: DeveloperProfile = serde_json::from_str(&response.text)?;
     println!("\nРезультат десериализации:");
     println!("{:#?}", profile);
 

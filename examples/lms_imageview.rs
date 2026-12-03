@@ -1,24 +1,18 @@
-use anylm::{
-    api::Messages,
-    completions::{Chunk, Completions},
-};
-use std::path::Path;
+use anylm::{Chunk, Completions, Content, Messages};
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error + Sync + Send>> {
-    // prepare messages:
-    let messages = Messages::new()
-        .user(vec![
-            Path::new("test-image.png").into(),
-            "What's on the picture?".into(),
-        ])
-        .wrap();
+    // prepare messages (a missing file is an error, not a panic):
+    let mut messages = Messages::new().user(vec![
+        Content::image_file("test-image.png", None)?,
+        "What's on the picture?".into(),
+    ]);
 
     // send request:
     let mut response = Completions::openai()
         .base_url("http://127.0.0.1:1234")
         .model("qwen/qwen3-vl-4b")
-        .send(messages)
+        .send(&mut messages)
         .await?;
 
     // read response stream:

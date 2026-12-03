@@ -12,8 +12,21 @@ pub struct ToolCallFunction {
 impl ToolCallFunction {
     /// Parses the function arguments
     pub fn parse_args<T: serde::de::DeserializeOwned>(&self) -> Result<T, Error> {
-        Ok(serde_json::from_str(&self.json_str)?)
+        // a tool without arguments may arrive as an empty string
+        let src = match self.json_str.trim() {
+            "" => "{}",
+            s => s,
+        };
+
+        serde_json::from_str(src).map_err(|source| Error::ToolArguments {
+            tool: self.name.clone(),
+            source: Box::new(source),
+        })
     }
+}
+
+fn default_tool_kind() -> String {
+    "function".to_string()
 }
 
 /// The tool call
@@ -21,16 +34,24 @@ impl ToolCallFunction {
 pub struct ToolCall {
     #[serde(default)]
     pub id: String,
-    #[serde(rename = "type")]
+    #[serde(rename = "type", default = "default_tool_kind")]
     pub kind: String,
     #[serde(rename = "function")]
     pub func: ToolCallFunction,
 }
 
 impl ToolCall {
+    /// Returns the arguments as a JSON object (`{}` if they are empty or not an object).
+    pub fn arguments_value(&self) -> JsonValue {
+        match json::from_str::<JsonValue>(self.func.json_str.trim()) {
+            Ok(v) if v.is_object() => v,
+            _ => json!({}),
+        }
+    }
+
     /// Parses the function arguments
     pub fn parse_args<T: serde::de::DeserializeOwned>(&self) -> Result<T, Error> {
-        Ok(serde_json::from_str(&self.func.json_str)?)
+        self.func.parse_args()
     }
 }
 

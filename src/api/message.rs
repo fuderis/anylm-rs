@@ -84,10 +84,12 @@ impl Message {
 
     /// Creates new assistant response message.
     pub fn assistant(content: Vec<Content>, tool_calls: Vec<ToolCall>) -> Self {
-        Self {
+        let mut msg = Self {
             tool_calls,
             ..Self::new(Role::Assistant, content)
-        }
+        };
+        msg.count_tokens();
+        msg
     }
 
     /// Creates new tool response message.
@@ -102,6 +104,18 @@ impl Message {
     pub fn map_content(&mut self, f: impl FnOnce(&mut Vec<Content>)) {
         f(&mut self.content);
         self.count_tokens();
+    }
+
+    /// Returns all text parts joined into one string.
+    pub fn text(&self) -> String {
+        self.extract_texts().join("")
+    }
+
+    /// Returns true if the message contains images.
+    pub fn has_images(&self) -> bool {
+        self.content
+            .iter()
+            .any(|c| matches!(c, Content::Image { .. }))
     }
 
     /// Extracts text parts from message content.
@@ -128,7 +142,8 @@ impl Message {
 
     /// Recounts & updates the total tokens count.
     pub fn count_tokens(&mut self) -> usize {
-        let count = utils::content_tokens(&self.content);
+        let count =
+            utils::content_tokens(&self.content) + utils::tool_calls_tokens(&self.tool_calls);
         self.tokens_count = count;
         count
     }

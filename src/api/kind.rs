@@ -35,13 +35,13 @@ impl ApiKind {
     /// Returns default API host for the protocol
     pub fn default_host(&self) -> &'static str {
         match self {
-            ApiKind::OpenAi => "https://api.openai.com/v1",
+            ApiKind::OpenAi => "https://api.openai.com",
 
             #[cfg(feature = "anthropic")]
-            ApiKind::Anthropic => "https://api.anthropic.com/v1",
+            ApiKind::Anthropic => "https://api.anthropic.com",
 
             #[cfg(feature = "google")]
-            ApiKind::Google => "https://generativelanguage.googleapis.com/v1beta",
+            ApiKind::Google => "https://generativelanguage.googleapis.com",
         }
     }
 
@@ -68,7 +68,10 @@ impl ApiKind {
             Self::OpenAi => "v1/chat/completions".to_string(),
 
             #[cfg(feature = "google")]
-            Self::Google => format!("v1beta/models/{}:streamGenerateContent?alt=sse", model),
+            Self::Google => format!(
+                "v1beta/models/{}:streamGenerateContent?alt=sse",
+                model.trim_start_matches("models/")
+            ),
         }
     }
 
@@ -82,7 +85,10 @@ impl ApiKind {
             Self::Anthropic => "v1/embeddings".to_string(),
 
             #[cfg(feature = "google")]
-            Self::Google => format!("v1beta/models/{}:embedContent", model),
+            Self::Google => format!(
+                "v1beta/models/{}:batchEmbedContents",
+                model.trim_start_matches("models/")
+            ),
         }
     }
 }

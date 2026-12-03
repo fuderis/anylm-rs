@@ -11,8 +11,6 @@ use std::{
 #[from(String, with = Content::text)]
 #[from(&str, with = Content::text)]
 #[from(Cow<'_, str>, with = Content::text)]
-#[from(&Path, expr = Content::image_file(value, None).unwrap())]
-#[from(PathBuf, expr = Content::image_file(value, None).unwrap())]
 pub enum Content {
     #[from(skip)]
     Text {
@@ -51,6 +49,22 @@ impl Content {
         })
     }
 
+    /// Creates new image content from a remote `http(s)` url.
+    pub fn image_remote(url: impl Into<String>, detail: Option<String>) -> Result<Self, Error> {
+        Ok(Self::Image {
+            image: Image::from_url(url)?,
+            detail,
+        })
+    }
+
+    /// Returns the text if this is a text content.
+    pub fn as_text(&self) -> Option<&str> {
+        match self {
+            Self::Text { text } => Some(text.as_str()),
+            _ => None,
+        }
+    }
+
     /// Returns true if text content is empty.
     pub fn is_empty(&self) -> bool {
         if let Self::Text { text } = self {
@@ -58,6 +72,67 @@ impl Content {
         } else {
             false
         }
+    }
+}
+
+impl TryFrom<&Path> for Content {
+    type Error = Error;
+
+    /// Reads an image file (never panics: a missing file is an `Err`).
+    fn try_from(path: &Path) -> Result<Self, Error> {
+        Content::image_file(path, None)
+    }
+}
+
+impl TryFrom<PathBuf> for Content {
+    type Error = Error;
+
+    fn try_from(path: PathBuf) -> Result<Self, Error> {
+        Content::image_file(path, None)
+    }
+}
+
+/// Anything that can be turned into a list of message contents.
+///
+/// Lets `Messages::user("text")`, `Messages::user(vec![...])` and
+/// `Messages::user(Content::text("..."))` all work.
+pub trait IntoContents {
+    fn into_contents(self) -> Vec<Content>;
+}
+
+impl IntoContents for Vec<Content> {
+    fn into_contents(self) -> Vec<Content> {
+        self
+    }
+}
+
+impl<const N: usize> IntoContents for [Content; N] {
+    fn into_contents(self) -> Vec<Content> {
+        self.into_iter().collect()
+    }
+}
+
+impl IntoContents for Content {
+    fn into_contents(self) -> Vec<Content> {
+        vec![self]
+    }
+}
+
+impl IntoContents for String {
+    fn into_contents(self) -> Vec<Content> {
+        vec![Content::text(self)]
+    }
+}
+
+impl IntoContents for &str {
+    fn into_contents(self) -> Vec<Content> {
+        vec![Content::text(self)]
+    }
+}
+
+impl IntoContents for &String {
+    fn into_contents(self) -> Vec<Content> {
+        vec![Content::text(self.as_str())]
     }
 }
 

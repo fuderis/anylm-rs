@@ -4,6 +4,9 @@
 compile_error!("Features 'rustls' and 'native-tls' cannot be enabled at the same time.");
 
 pub mod error;
+pub use error::Error;
+
+mod http;
 mod prelude;
 pub mod utils;
 
@@ -18,17 +21,15 @@ pub use anylm_schema::Schema;
 
 pub mod api;
 pub use api::{
-    Content, IntoSchema, JsonSchema, JsonSchemaKind, Message, Messages, Tool, ToolCall,
-    ToolCallFunction,
+    ApiKind, Content, IntoContents, IntoSchema, JsonSchema, JsonSchemaKind, Message, Messages,
+    Role, Tool, ToolCall, ToolCallFunction, Visibility,
 };
 
 pub mod completions;
-pub use completions::{Chunk, Completions};
+pub use completions::{Chunk, Completions, FinishReason, Response, Stream, Usage};
 
 pub mod embeddings;
 pub use embeddings::{Embedding, Embeddings, EmbeddingsData, Search};
 
-pub mod chunk;
-
 pub use bytes::{self, Bytes};
-pub use pearce::{self, Proxy};
+pub use reqwest::{self, Proxy};

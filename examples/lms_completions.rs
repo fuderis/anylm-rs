@@ -1,20 +1,15 @@
-use anylm::{
-    api::Messages,
-    completions::{Chunk, Completions},
-};
+use anylm::{Chunk, Completions, Messages};
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error + Sync + Send>> {
     // prepare messages:
-    let messages = Messages::new()
-        .user(vec!["Hello, how are you doing?".into()])
-        .wrap();
+    let mut messages = Messages::new().user("Hello, how are you doing?");
 
     // send request:
     let mut response = Completions::openai()
         .base_url("http://localhost:1234")
         .model("qwen/qwen3-vl-4b")
-        .send(messages)
+        .send(&mut messages)
         .await?;
 
     // read response stream:
@@ -24,6 +19,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Sync + Send>> {
         }
     }
     println!();
+
+    // usage and finish reason are known when the stream is over:
+    if let Some(usage) = response.usage() {
+        println!("[tokens: {}, finish: {:?}]", usage.total_tokens, response.finish_reason());
+    }
+
+    // the answer is already in the dialog:
+    println!("messages in context: {}", messages.len());
 
     Ok(())
 }

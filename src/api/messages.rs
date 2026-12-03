@@ -1,10 +1,14 @@
-use super::{Content, Message, Role, Visibility};
-use crate::{Image, api::ToolCall, prelude::*};
+use super::{Content, IntoContents, Message, Role, Visibility};
+use crate::{Image, api::ToolCall, prelude::*, utils};
 
-use std::{path::Path, sync::Arc};
-use tokio::{fs, io, sync::Mutex};
+use std::path::Path;
+use tokio::{fs, io};
 
-/// Request messages.
+/// Request messages (the dialog context).
+///
+/// `Messages` is a plain value: completions borrow it as `&mut Messages`,
+/// stream the answer and append the assistant message when the stream ends.
+/// No `Arc<Mutex<_>>` is needed.
 #[derive(Default, Debug, Clone, Eq, PartialEq)]
 pub struct Messages {
     pub messages: Vec<Message>,
@@ -26,10 +30,14 @@ impl Messages {
         let mut messages = Vec::new();
 
         // read file lines
-        for line in contents.lines() {
+        for (idx, line) in contents.lines().enumerate() {
             let line = line.trim();
             if !line.is_empty() {
-                let msg: Message = json::from_str(line)?;
+                let msg: Message =
+                    json::from_str(line).map_err(|source| Error::InvalidMessagesFile {
+                        line: idx + 1,
+                        source: Box::new(source),
+                    })?;
                 messages.push(msg);
             }
         }
@@ -54,7 +62,17 @@ impl Messages {
             contents.push('\n');
         }
 
-        fs::write(path.as_ref(), contents).await?;
+        // writing into a temp file and renaming: a crash can't corrupt the history
+        let path = path.as_ref();
+        let mut tmp = path.as_os_str().to_owned();
+        tmp.push(".tmp");
+        let tmp = PathBuf::from(tmp);
+
+        fs::write(&tmp, contents).await?;
+        if let Err(e) = fs::rename(&tmp, path).await {
+            let _ = fs::remove_file(&tmp).await;
+            return Err(e.into());
+        }
         Ok(())
     }
 
@@ -136,99 +154,159 @@ impl Messages {
     }
 
     /// Adds system message to request.
-    pub fn system(self, content: Vec<Content>) -> Self {
-        self.message(Message::system(content))
+    pub fn system(self, content: impl IntoContents) -> Self {
+        self.message(Message::system(content.into_contents()))
     }
     /// Adds user message to request.
-    pub fn user(self, content: Vec<Content>) -> Self {
-        self.message(Message::user(content))
+    pub fn user(self, content: impl IntoContents) -> Self {
+        self.message(Message::user(content.into_contents()))
     }
     /// Adds assistant message to request.
-    pub fn assistant(self, content: Vec<Content>, tool_calls: Vec<ToolCall>) -> Self {
-        self.message(Message::assistant(content, tool_calls))
+    pub fn assistant(self, content: impl IntoContents, tool_calls: Vec<ToolCall>) -> Self {
+        self.message(Message::assistant(content.into_contents(), tool_calls))
     }
     /// Adds tool message to request.
-    pub fn tool(self, tool_call_id: String, content: Vec<Content>) -> Self {
-        self.message(Message::tool(content, tool_call_id))
+    pub fn tool(self, tool_call_id: impl Into<String>, content: impl IntoContents) -> Self {
+        self.message(Message::tool(content.into_contents(), tool_call_id.into()))
     }
 
     /// Adds system message to request.
-    pub fn add_system(&mut self, content: Vec<Content>) {
-        self.add_message(Message::system(content));
+    pub fn add_system(&mut self, content: impl IntoContents) {
+        self.add_message(Message::system(content.into_contents()));
     }
     /// Adds user message to request.
-    pub fn add_user(&mut self, content: Vec<Content>) {
-        self.add_message(Message::user(content));
+    pub fn add_user(&mut self, content: impl IntoContents) {
+        self.add_message(Message::user(content.into_contents()));
     }
     /// Adds assistant message to request.
-    pub fn add_assistant(&mut self, content: Vec<Content>, tool_calls: Vec<ToolCall>) {
-        self.add_message(Message::assistant(content, tool_calls));
+    pub fn add_assistant(&mut self, content: impl IntoContents, tool_calls: Vec<ToolCall>) {
+        self.add_message(Message::assistant(content.into_contents(), tool_calls));
     }
     /// Adds tool message to request.
-    pub fn add_tool(&mut self, tool_call_id: String, content: Vec<Content>) {
-        self.add_message(Message::tool(content, tool_call_id));
+    pub fn add_tool(&mut self, tool_call_id: impl Into<String>, content: impl IntoContents) {
+        self.add_message(Message::tool(content.into_contents(), tool_call_id.into()));
     }
 
-    /// Wraps into Arc<Mutex<_>>.
-    pub fn wrap(self) -> Arc<Mutex<Self>> {
-        arc!(Mutex::new(self))
+    /// Returns the messages count.
+    pub fn len(&self) -> usize {
+        self.messages.len()
+    }
+
+    /// Returns true if there are no messages.
+    pub fn is_empty(&self) -> bool {
+        self.messages.is_empty()
+    }
+
+    /// Returns the last message.
+    pub fn last(&self) -> Option<&Message> {
+        self.messages.last()
+    }
+
+    /// Returns the last message (mutable).
+    pub fn last_mut(&mut self) -> Option<&mut Message> {
+        self.messages.last_mut()
+    }
+
+    /// Iterates over the messages.
+    pub fn iter(&self) -> std::slice::Iter<'_, Message> {
+        self.messages.iter()
+    }
+
+    /// Returns the last assistant message.
+    pub fn last_assistant(&self) -> Option<&Message> {
+        self.messages.iter().rev().find(|m| m.role.is_assistant())
+    }
+
+    /// Removes all messages.
+    pub fn clear(&mut self) {
+        self.messages.clear();
+        self.tokens_count = 0;
+    }
+
+    /// Iterates over the messages that are sent to LLM (all except `Debug` ones).
+    pub fn sendable(&self) -> impl Iterator<Item = &Message> {
+        self.messages
+            .iter()
+            .filter(|m| m.visibility != Visibility::Debug)
+    }
+}
+
+impl<'a> IntoIterator for &'a Messages {
+    type Item = &'a Message;
+    type IntoIter = std::slice::Iter<'a, Message>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.messages.iter()
+    }
+}
+
+impl IntoIterator for Messages {
+    type Item = Message;
+    type IntoIter = std::vec::IntoIter<Message>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.messages.into_iter()
+    }
+}
+
+impl Extend<Message> for Messages {
+    fn extend<T: IntoIterator<Item = Message>>(&mut self, iter: T) {
+        for msg in iter {
+            self.add_message(msg);
+        }
     }
 }
 
 impl Messages {
     /// Finds index of response message, or creates a new one.
+    ///
+    /// * `None` - the assistant message: the last one is continued if it's an assistant
+    ///   message, otherwise a new assistant message is created (so the text never
+    ///   lands *before* tool results it follows).
+    /// * `Some(id)` - the tool message with this `tool_call_id`.
     fn find_or_create_index(&mut self, tool_call_id: Option<&str>) -> usize {
-        let mut target_idx = None;
+        let found = match tool_call_id {
+            None => match self.messages.last() {
+                Some(last) if last.role == Role::Assistant => Some(self.messages.len() - 1),
+                _ => None,
+            },
+            Some(id) => self
+                .messages
+                .iter()
+                .rposition(|m| m.role == Role::Tool && m.tool_call_id == id),
+        };
 
-        match tool_call_id {
-            // assistant response
-            None => {
-                if let Some(last_msg) = self.messages.last() {
-                    match last_msg.role {
-                        Role::User => {}
-                        Role::Assistant => {
-                            target_idx = Some(self.messages.len() - 1);
-                        }
-                        Role::Tool | Role::System => {
-                            if let Some((idx, _)) = self
-                                .messages
-                                .iter()
-                                .enumerate()
-                                .rev()
-                                .find(|(_, m)| m.role == Role::Assistant)
-                            {
-                                target_idx = Some(idx);
-                            }
-                        }
-                    }
-                }
-            }
-
-            // tool call response
-            Some(id) => {
-                if let Some((idx, _)) = self
-                    .messages
-                    .iter()
-                    .enumerate()
-                    .rev()
-                    .find(|(_, m)| m.role == Role::Tool && m.tool_call_id == id)
-                {
-                    target_idx = Some(idx);
-                }
-            }
+        if let Some(idx) = found {
+            return idx;
         }
 
-        // return index or create a new one
-        if let Some(idx) = target_idx {
-            idx
-        } else {
-            let new_msg = match tool_call_id {
-                Some(id) => Message::tool(vec![], id.to_string()),
-                None => Message::assistant(vec![], vec![]),
-            };
-            self.add_message(new_msg);
-            self.messages.len() - 1
+        let new_msg = match tool_call_id {
+            Some(id) => Message::tool(vec![], id.to_string()),
+            None => Message::assistant(vec![], vec![]),
+        };
+        self.add_message(new_msg);
+        self.messages.len() - 1
+    }
+
+    /// Appends content into the target message and updates token counters.
+    fn append_content(&mut self, tool_call_id: Option<&str>, content: Content, tokens: usize) {
+        let idx = self.find_or_create_index(tool_call_id);
+        let msg = &mut self.messages[idx];
+
+        // glue neighbouring text parts together
+        let mut merged = false;
+        if let Content::Text { text } = &content {
+            if let Some(Content::Text { text: last }) = msg.content.last_mut() {
+                last.push_str(text);
+                merged = true;
+            }
         }
+        if !merged {
+            msg.content.push(content);
+        }
+
+        msg.tokens_count += tokens;
+        self.tokens_count += tokens;
     }
 
     /// Push text content part into last message (assistant/tool).
@@ -237,20 +315,16 @@ impl Messages {
             return;
         }
 
-        let idx = self.find_or_create_index(tool_call_id);
-        let msg = &mut self.messages[idx];
-        let old_msg_tokens = msg.tokens_count;
-
-        if let Some(Content::Text { text }) = msg.content.last_mut() {
-            text.push_str(text_part);
-        } else {
-            msg.content.push(Content::Text {
+        // incremental counting: re-tokenizing the whole message on every streamed
+        // part would be quadratic
+        let tokens = utils::count_tokens(text_part);
+        self.append_content(
+            tool_call_id,
+            Content::Text {
                 text: text_part.to_string(),
-            });
-        }
-
-        self.tokens_count -= old_msg_tokens;
-        self.tokens_count += msg.count_tokens();
+            },
+            tokens,
+        );
     }
 
     /// Push new content into last message (assistant/tool).
@@ -260,28 +334,57 @@ impl Messages {
             return;
         }
 
-        let idx = self.find_or_create_index(tool_call_id);
-        let msg = &mut self.messages[idx];
-        let old_msg_tokens = msg.tokens_count;
-
-        msg.content.push(content);
-
-        self.tokens_count -= old_msg_tokens;
-        self.tokens_count += msg.count_tokens();
+        let tokens = utils::content_tokens(std::slice::from_ref(&content));
+        self.append_content(tool_call_id, content, tokens);
     }
 
     /// Push new image content into last message (assistant/tool).
     pub fn push_image(&mut self, tool_call_id: Option<&str>, image: Image, detail: Option<String>) {
         let content = Content::Image { image, detail };
+        let tokens = utils::content_tokens(std::slice::from_ref(&content));
+        self.append_content(tool_call_id, content, tokens);
+    }
 
-        let idx = self.find_or_create_index(tool_call_id);
-        let msg = &mut self.messages[idx];
-        let old_msg_tokens = msg.tokens_count;
+    /// Removes the oldest dialog turns (user message + everything up to the next user message)
+    /// until the context fits into `limit` tokens. System messages are always kept,
+    /// the last turn is never removed.
+    ///
+    /// Returns the removed messages, or `Error::ContextOverflowing` if the dialog
+    /// still doesn't fit (the last turn alone is too big).
+    pub fn trim_to_tokens(&mut self, limit: usize) -> Result<Vec<Message>, Error> {
+        let mut removed = vec![];
 
-        msg.content.push(content);
+        while self.tokens_count > limit {
+            let mut users = self
+                .messages
+                .iter()
+                .enumerate()
+                .filter(|(_, m)| m.role.is_user())
+                .map(|(i, _)| i);
 
-        self.tokens_count -= old_msg_tokens;
-        self.tokens_count += msg.count_tokens();
+            let (Some(first), Some(second)) = (users.next(), users.next()) else {
+                break;
+            };
+            drop(users);
+
+            let tail = self.messages.split_off(second);
+            let head = std::mem::take(&mut self.messages);
+            for (i, msg) in head.into_iter().enumerate() {
+                if i >= first && !msg.role.is_system() {
+                    removed.push(msg);
+                } else {
+                    self.messages.push(msg);
+                }
+            }
+            self.messages.extend(tail);
+            self.count_tokens();
+        }
+
+        if self.tokens_count > limit {
+            Err(Error::ContextOverflowing)
+        } else {
+            Ok(removed)
+        }
     }
 
     /// Removes messages from the context and returns them [> 0 - from start, < 0 - from end].

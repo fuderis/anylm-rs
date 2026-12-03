@@ -1,7 +1,4 @@
-use anylm::{
-    api::{Messages, Schema},
-    completions::{Chunk, Completions},
-};
+use anylm::{Completions, Messages, api::Schema};
 
 /// The person structure
 #[allow(dead_code)]
@@ -15,33 +12,23 @@ struct Person {
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error + Sync + Send>> {
     // prepare messages:
-    let messages = Messages::new()
-        .user(vec!["John Smith, 30 years old".into()])
-        .wrap();
+    let mut messages = Messages::new().user("John Smith, 30 years old");
 
     // send request:
-    let mut response = Completions::openai()
+    let response = Completions::openai()
         .base_url("http://127.0.0.1:1234")
-        .model("qwen/qwen3-vl-4b")
+        .model("qwen/qwen2.5-vl-7b")
         .schema(
             Schema::object("The user structure")
                 .required_property("first_name", Schema::string("The user first name"))
                 .optional_property("last_name", Schema::string("The user last name"))
                 .required_property("age", Schema::integer("The user age")),
         )
-        .send(messages)
+        .complete(&mut messages)
         .await?;
 
-    // read response stream:
-    let mut json_str = String::new();
-    while let Some(chunk) = response.next().await {
-        if let Chunk::Text(text) = chunk? {
-            json_str.push_str(&text);
-        }
-    }
-
     // parse response as JSON:
-    let person: Person = serde_json::from_str(&json_str)?;
+    let person: Person = serde_json::from_str(&response.text)?;
     println!("{person:#?}");
 
     Ok(())

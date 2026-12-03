@@ -1,220 +1,276 @@
-use super::*;
-use crate::api::*;
+//! OpenAI-compatible API (`/v1/chat/completions`).
 
-use futures::StreamExt;
-use pearce::{Header, Method, Receiver};
-use std::collections::HashMap;
-use tokio::task::JoinHandle;
+use super::{Chunk, Completions, FinishReason, Response, Stream, Usage, stream::*};
+use crate::{api::*, error::ResponseError, http, prelude::*, utils};
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct OpenAiCompletions(pub Completions);
+use reqwest::header::ACCEPT;
+use std::collections::BTreeMap;
 
-impl std::ops::Deref for OpenAiCompletions {
-    type Target = Completions;
-    fn deref(&self) -> &Self::Target {
-        &self.0
+pub(super) async fn send<'a>(
+    c: &Completions,
+    messages: &'a mut Messages,
+) -> Result<Stream<'a>, Error> {
+    let body = build_body(c, messages)?;
+    let key = c.resolve_api_key();
+
+    let mut request = c
+        .client()?
+        .post(c.url())
+        .header(ACCEPT, "text/event-stream")
+        .json(&body);
+
+    if !key.is_empty() {
+        request = request.bearer_auth(key);
+    }
+
+    let response = http::check(request.send().await?).await?;
+    Ok(Stream::new(messages, response, Box::new(OpenAiDecoder::default())))
+}
+
+// --- request ---
+
+fn build_body(c: &Completions, messages: &Messages) -> Result<JsonValue, Error> {
+    let official = c.is_default_base_url();
+    let msgs: Vec<JsonValue> = messages.sendable().map(message_json).collect();
+
+    let mut body = json!({
+        "model": c.model,
+        "messages": msgs,
+        "stream": true,
+        "stream_options": { "include_usage": true },
+        "temperature": utils::f32_to_f64(c.temperature),
+    });
+
+    // `-1` / `0` means "no limit" (LM Studio style): the field is just omitted
+    if c.max_tokens > 0 {
+        // the official API deprecated `max_tokens` in favour of `max_completion_tokens`
+        let key = if official {
+            "max_completion_tokens"
+        } else {
+            "max_tokens"
+        };
+        body[key] = json!(c.max_tokens);
+    }
+
+    if let Some(schema) = &c.schema {
+        body["response_format"] = schema.to_openai_format_for(official)?;
+    }
+
+    if !c.tools.is_empty() {
+        let tools = c
+            .tools
+            .iter()
+            .map(|t| t.to_openai_format())
+            .collect::<Result<Vec<_>, _>>()?;
+        body["tools"] = json!(tools);
+    }
+
+    Ok(body)
+}
+
+fn content_part(part: &Content) -> JsonValue {
+    match part {
+        Content::Text { text } => json!({ "type": "text", "text": text }),
+        Content::Image { image, detail } => {
+            let mut img = json!({ "url": image.url });
+            if let Some(detail) = detail {
+                img["detail"] = json!(detail);
+            }
+            json!({ "type": "image_url", "image_url": img })
+        }
     }
 }
 
-impl std::ops::DerefMut for OpenAiCompletions {
-    fn deref_mut(&mut self) -> &mut Self::Target {
-        &mut self.0
+/// A plain string is understood by every server, parts are used only for images.
+fn content_json(msg: &Message) -> JsonValue {
+    if msg.has_images() {
+        json!(msg.content.iter().map(content_part).collect::<Vec<_>>())
+    } else {
+        json!(msg.text())
     }
 }
 
-impl_completions_builders!(OpenAiCompletions);
+fn message_json(msg: &Message) -> JsonValue {
+    match msg.role {
+        Role::System => json!({ "role": "system", "content": msg.text() }),
 
-impl OpenAiCompletions {
-    pub async fn send(&mut self, messages: Arc<Mutex<Messages>>) -> Result<Stream, Error> {
-        let url = self.build_url();
+        Role::User => json!({ "role": "user", "content": content_json(msg) }),
 
-        let mut data = json::to_value(&self.0)?;
-        let data_obj = data.as_object_mut().unwrap();
-        data_obj.remove("tokens_count");
+        Role::Assistant => {
+            let text = msg.text();
+            let mut v = json!({ "role": "assistant" });
 
-        let mut msgs_val = messages.lock().await.to_json()?;
-        if let Some(arr) = msgs_val.as_array_mut() {
-            for msg in arr {
-                if let Some(obj) = msg.as_object_mut() {
-                    obj.remove("tokens_count");
-                    obj.remove("timestamp");
+            // `content` must be null (not "") when there is only a tool call
+            v["content"] = if text.is_empty() && !msg.tool_calls.is_empty() {
+                JsonValue::Null
+            } else {
+                json!(text)
+            };
+
+            if !msg.tool_calls.is_empty() {
+                v["tool_calls"] = json!(msg.tool_calls);
+            }
+            v
+        }
+
+        Role::Tool => json!({
+            "role": "tool",
+            "tool_call_id": msg.tool_call_id,
+            "content": content_json(msg),
+        }),
+    }
+}
+
+// --- response ---
+
+/// OpenAI stream decoder.
+#[derive(Default)]
+struct OpenAiDecoder {
+    tools: BTreeMap<usize, PartialToolCall>,
+    last_tool: Option<usize>,
+    seq: usize,
+}
+
+impl OpenAiDecoder {
+    /// Accumulates one `tool_calls[]` delta.
+    fn tool_delta(&mut self, delta: &JsonValue) {
+        let id = delta.get("id").and_then(|v| v.as_str()).unwrap_or("");
+
+        // some servers don't send `index`: a new call is detected by a new `id`
+        let idx = match delta.get("index").and_then(|v| v.as_u64()) {
+            Some(i) => i as usize,
+            None => match self.last_tool {
+                Some(last)
+                    if id.is_empty() || self.tools.get(&last).is_some_and(|t| t.id == id) =>
+                {
+                    last
                 }
-            }
-        }
-        data_obj.insert("messages".to_string(), msgs_val);
-        data_obj.insert("stream".to_string(), JsonValue::Bool(true));
+                Some(last) => last + 1,
+                None => 0,
+            },
+        };
+        self.last_tool = Some(idx);
 
-        if let Some(schema) = self.schema.take() {
-            data_obj.remove("schema");
-            data_obj.insert("response_format".to_string(), schema.to_openai_format()?);
-        }
+        let tool = self.tools.entry(idx).or_default();
 
-        if !self.tools.is_empty() {
-            let mut tools_json = Vec::new();
-            for tool in &self.tools {
-                tools_json.push(tool.to_openai_format()?);
-            }
-            data_obj.insert("tools".to_string(), JsonValue::Array(tools_json));
+        if !id.is_empty() {
+            tool.id = id.to_string();
         }
 
-        let response = self
-            .build_client(Method::Post, &url)?
-            .header(Header::ContentType, "application/json")
-            .header(Header::Accept, "text/event-stream")
-            .header(
-                Header::Authorization,
-                format!(
-                    "Bearer {}",
-                    if let Some(key) = self.api_key.as_ref() {
-                        key
-                    } else {
-                        ""
-                    }
-                ),
-            )
-            .json(&data_obj)
-            .send()
-            .await?
-            .error_for_status()?;
+        let Some(func) = delta.get("function") else {
+            return;
+        };
 
-        let bytes_stream = response.bytes_stream().map(|r| r.map_err(Into::into));
-        let reader = pearce::stream_reader::<ResponseChunk>(bytes_stream);
-        let (tx, rx) = mpsc::unbounded_channel();
-        let handle = Self::spawn_reader(reader, tx, messages);
+        // the name is sent once, some servers repeat it in every delta
+        if let Some(name) = func.get("name").and_then(|v| v.as_str())
+            && tool.name.is_empty()
+        {
+            tool.name = name.to_string();
+        }
 
-        Ok(Stream { rx, handle })
+        match func.get("arguments") {
+            Some(JsonValue::String(args)) => tool.args_buf.push_str(args),
+            // some servers (Ollama) send the arguments as an object
+            Some(args @ JsonValue::Object(_)) => tool.args_buf = args.to_string(),
+            _ => {}
+        }
     }
 
-    fn spawn_reader(
-        mut reader: Receiver<ResponseChunk>,
-        tx: mpsc::UnboundedSender<Result<Chunk, DynError>>,
-        messages: Arc<Mutex<Messages>>,
-    ) -> JoinHandle<()> {
-        tokio::spawn(async move {
-            let mut full_text = String::new();
-            let mut tool_calls = vec![];
-            let mut allocated_tool_ids = vec![];
-            let mut tool_buffers = HashMap::<usize, PartialToolCall>::new();
+    /// Turns the accumulated tool calls into chunks.
+    fn flush_tools(&mut self) -> Vec<Chunk> {
+        let tools = std::mem::take(&mut self.tools);
 
-            loop {
-                // extract the next chunk or exit immediately if rx is blocked by the client.
-                let res = tokio::select! {
-                    _ = tx.closed() => {
-                        // client disconnected — stopping reading the stream.
-                        return;
-                    }
-                    res = reader.recv() => res,
-                };
+        tools
+            .into_values()
+            .filter_map(|tool| tool.finish(&mut self.seq))
+            .map(Chunk::Tool)
+            .collect()
+    }
+}
 
-                match res {
-                    Ok(Some(chunk)) => match chunk {
-                        ResponseChunk::OpenAi(OpenAIChunk { choices }) => {
-                            for choice in choices {
-                                if let Some(delta) = choice.delta {
-                                    if let Some(content) = delta.content {
-                                        if !content.is_empty() {
-                                            full_text.push_str(&content);
-                                            if tx.send(Ok(Chunk::Text(content))).is_err() {
-                                                return;
-                                            }
-                                        }
-                                    }
+fn non_empty<'v>(v: &'v JsonValue, key: &str) -> Option<&'v str> {
+    v.get(key).and_then(|s| s.as_str()).filter(|s| !s.is_empty())
+}
 
-                                    if let Some(tc_list) = delta.tool_calls {
-                                        for tc in tc_list {
-                                            if let Some(idx) = tc.index {
-                                                let entry = tool_buffers.entry(idx).or_default();
-                                                if let Some(id) = tc.id
-                                                    && !id.is_empty()
-                                                {
-                                                    entry.id = id;
-                                                }
-                                                if let Some(fn_delta) = tc.function {
-                                                    if let Some(name) = fn_delta.name
-                                                        && !name.is_empty()
-                                                    {
-                                                        entry.name = name;
-                                                    }
-                                                    if let Some(args) = fn_delta.arguments {
-                                                        entry.args_buf.push_str(&args);
-                                                    }
-                                                }
-                                            }
-                                        }
-                                    }
-                                }
+fn number(v: Option<&JsonValue>) -> usize {
+    v.and_then(|v| v.as_u64()).unwrap_or(0) as usize
+}
 
-                                if choice.finish_reason.is_some() {
-                                    Self::flush_buffers(
-                                        &mut tool_buffers,
-                                        &mut tool_calls,
-                                        &mut allocated_tool_ids,
-                                        &tx,
-                                    );
-                                }
-                            }
-                        }
-                        ResponseChunk::Error(err) => {
-                            let _ = tx
-                                .send(Err(
-                                    Error::ResponseError(ResponseError { error: err }).into()
-                                ));
-                            return;
-                        }
-                        _ => {}
-                    },
-                    Ok(None) => break,
-                    Err(e) => {
-                        let _ = tx.send(Err(e));
+fn parse_usage(u: &JsonValue) -> Usage {
+    let prompt = number(u.get("prompt_tokens"));
+    let completion = number(u.get("completion_tokens"));
+    let total = number(u.get("total_tokens"));
+
+    Usage {
+        prompt_tokens: prompt,
+        completion_tokens: completion,
+        total_tokens: if total > 0 { total } else { prompt + completion },
+        cached_tokens: number(u.pointer("/prompt_tokens_details/cached_tokens")),
+        reasoning_tokens: number(u.pointer("/completion_tokens_details/reasoning_tokens")),
+    }
+}
+
+impl Decoder for OpenAiDecoder {
+    fn feed(&mut self, event: &JsonValue, out: &mut Response) -> Result<Vec<Chunk>, Error> {
+        if let Some(err) = ResponseError::from_event(event) {
+            return Err(Error::ResponseError(err));
+        }
+
+        let mut chunks = Vec::new();
+
+        let choices = event.get("choices").and_then(|c| c.as_array());
+        for choice in choices.into_iter().flatten() {
+            // only the first candidate is read (`n > 1` is not supported)
+            if choice.get("index").and_then(|i| i.as_u64()).unwrap_or(0) != 0 {
+                continue;
+            }
+
+            if let Some(delta) = choice.get("delta") {
+                for key in ["reasoning_content", "reasoning", "thinking"] {
+                    if let Some(text) = non_empty(delta, key) {
+                        out.reasoning.push_str(text);
                         break;
                     }
                 }
+
+                if let Some(text) = non_empty(delta, "content") {
+                    chunks.push(Chunk::Text(text.to_string()));
+                }
+
+                // a refusal is the answer too
+                if let Some(text) = non_empty(delta, "refusal") {
+                    chunks.push(Chunk::Text(text.to_string()));
+                }
+
+                for call in delta
+                    .get("tool_calls")
+                    .and_then(|t| t.as_array())
+                    .into_iter()
+                    .flatten()
+                {
+                    self.tool_delta(call);
+                }
+
+                // legacy function calling
+                if let Some(func) = delta.get("function_call") {
+                    self.tool_delta(&json!({ "index": 0, "function": func }));
+                }
             }
 
-            Self::flush_buffers(
-                &mut tool_buffers,
-                &mut tool_calls,
-                &mut allocated_tool_ids,
-                &tx,
-            );
-
-            let mut lock = messages.lock().await;
-            lock.add_assistant(vec![full_text.into()], tool_calls);
-            for id in allocated_tool_ids {
-                lock.push_str(Some(&id), "");
+            if let Some(reason) = non_empty(choice, "finish_reason") {
+                chunks.extend(self.flush_tools());
+                out.finish_reason = Some(FinishReason::from_openai(reason));
             }
-        })
+        }
+
+        if let Some(usage) = event.get("usage").filter(|u| u.is_object()) {
+            out.usage = Some(parse_usage(usage));
+        }
+
+        Ok(chunks)
     }
 
-    fn flush_buffers(
-        tool_buffers: &mut HashMap<usize, PartialToolCall>,
-        tool_calls: &mut Vec<ToolCall>,
-        allocated_tool_ids: &mut Vec<String>,
-        tx: &mpsc::UnboundedSender<Result<Chunk, DynError>>,
-    ) {
-        for (_, buf) in tool_buffers.drain() {
-            if buf.name.is_empty() {
-                continue;
-            }
-            let final_id = if buf.id.is_empty() {
-                format!("call_{}", buf.name)
-            } else {
-                buf.id
-            };
-
-            allocated_tool_ids.push(final_id.clone());
-
-            let tool = ToolCall {
-                id: final_id,
-                kind: "function".to_string(),
-                func: ToolCallFunction {
-                    name: buf.name,
-                    json_str: buf.args_buf,
-                },
-            };
-
-            tool_calls.push(tool.clone());
-            let _ = tx.send(Ok(Chunk::Tool(tool)));
-        }
+    fn finish(&mut self, _out: &mut Response) -> Vec<Chunk> {
+        self.flush_tools()
     }
 }
