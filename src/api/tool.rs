@@ -58,13 +58,13 @@ impl ToolCall {
 /// The tool call structure
 #[derive(Debug, Default, Clone, Serialize, Deserialize)]
 pub struct Tool {
-    name: String,
+    pub name: String,
     #[serde(skip_serializing_if = "Option::is_none")]
-    description: Option<String>,
+    pub description: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    parameters: Option<JsonSchema>,
+    pub parameters: Option<JsonSchema>,
     #[serde(skip_serializing_if = "HashMap::is_empty", default)]
-    properties: HashMap<String, JsonSchema>,
+    pub properties: HashMap<String, JsonSchema>,
 }
 
 impl Tool {
